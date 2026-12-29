@@ -1,0 +1,17 @@
+# EDX-7670 PoC: runs on a push to a poc/** branch.
+name: Performance Test PoC
+
+on:
+  push:
+    branches: ['poc/**']
+
+permissions:
+  contents: read
+
+jobs:
+  performance-test:
+    uses: ./.github/workflows/taf-test.yml
+    with:
+      test: performance-test
+      timeout: 60
+      ref: ${{ github.ref }}

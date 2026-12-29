@@ -5,7 +5,7 @@ on:
   workflow_call:
     inputs:
       test:
-        description: smoke-test, functional-test or integration-test
+        description: smoke-test, functional-test, integration-test or performance-test
         type: string
         required: true
       timeout:
@@ -103,6 +103,8 @@ jobs:
                 files=$(find "$dir" -path "*/ci/tests/*.xml")
                 if [ -z "$files" ]; then echo "::warning::No test result for $name"; continue; fi
                 rebot --nostatusrc --name "$name" --outputdir logs --log "$name-log.html" --report NONE $files
+                # Only the performance test has a summary
+                find "$dir" -path "*/ci/performance-metrics.html" -exec cp {} "logs/$name-summary.html" \;
               done'
 
       - name: Merge logs into one HTML file with tabs
@@ -111,7 +113,7 @@ jobs:
           import base64, gzip, os, pathlib
 
           name = os.environ["REPORT_NAME"]
-          logs = sorted(pathlib.Path("logs").glob("*-log.html"))
+          logs = sorted(pathlib.Path("logs").glob("*.html"))
           if not logs:
               raise SystemExit("No logs to merge")
           # Compress the logs, the functional test ones are over 10 MB each

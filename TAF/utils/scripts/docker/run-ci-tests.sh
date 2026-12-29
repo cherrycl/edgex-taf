@@ -1,6 +1,6 @@
 #!/bin/bash
 # Deploy EdgeX, run one kind of test and shut down. Exits 1 when a deployment or a test fails.
-# Usage: WORK_DIR=<edgex-taf root> ./run-ci-tests.sh <smoke-test | functional-test | integration-test> [SECURITY_SERVICE_NEEDED: false | true]
+# Usage: WORK_DIR=<edgex-taf root> ./run-ci-tests.sh <smoke-test | functional-test | integration-test | performance-test> [SECURITY_SERVICE_NEEDED: false | true]
 # The smoke test is the cases tagged SmokeTest in the functional and integration tests.
 #
 # TUC always exits 0, even when tests fail or no test matches, so the result is
@@ -18,7 +18,7 @@ ARCH=${ARCH:-x86_64}  # x86_64 or arm64
 [ "$SECURITY_SERVICE_NEEDED" = true ] && USE_SECURITY=-security- || USE_SECURITY=-
 
 case $TEST in
-  smoke-test | functional-test | integration-test) ;;
+  smoke-test | functional-test | integration-test | performance-test) ;;
   *) echo "Unknown test: '${TEST}'"; exit 1 ;;
 esac
 
@@ -26,13 +26,14 @@ SCRIPT_DIR=${WORK_DIR}/TAF/utils/scripts/docker
 REPORT_DIR=TAF/testArtifacts/reports/ci  # relative to WORK_DIR
 SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}
 FAILED=0
+TAF_DOCKER_ARGS=()
 
 run_taf() {
   docker run --rm --network host -v "${WORK_DIR}:${WORK_DIR}:z" -w "${WORK_DIR}" \
     --security-opt label:disable -v /var/run/docker.sock:/var/run/docker.sock \
     -e COMPOSE_IMAGE="${COMPOSE_IMAGE}" -e ARCH="${ARCH}" \
     -e SECURITY_SERVICE_NEEDED="${SECURITY_SERVICE_NEEDED}" -v /tmp/edgex/secrets:/tmp/edgex/secrets:z \
-    --env-file "${SCRIPT_DIR}/common-taf.env" "${TAF_COMMON_IMAGE}" "$@"
+    --env-file "${SCRIPT_DIR}/common-taf.env" "${TAF_DOCKER_ARGS[@]}" "${TAF_COMMON_IMAGE}" "$@"
 }
 
 run_compose() {
@@ -99,7 +100,7 @@ shutdown() {
 
 # Remove previous reports, which are owned by root, so they can't be mistaken for new results
 docker run --rm -v "${WORK_DIR}:${WORK_DIR}:z" -w "${WORK_DIR}" --entrypoint rm \
-  "${TAF_COMMON_IMAGE}" -rf "$REPORT_DIR" || exit 1
+  "${TAF_COMMON_IMAGE}" -rf "$REPORT_DIR" TAF/testArtifacts/reports/edgex || exit 1
 mkdir -p "${WORK_DIR}/${REPORT_DIR}"
 {
   echo "| Stage | Result | Passed | Failed | Elapsed (s) |"
@@ -124,6 +125,23 @@ integration_test() {
   shutdown integration-test
 }
 
+# The test cases deploy EdgeX and shut it down themselves
+performance_test() {
+  local edgex_dir=${WORK_DIR}/TAF/testArtifacts/reports/edgex  # the summary report is always written here
+  (cd "$SCRIPT_DIR" && bash get-compose-file-performance.sh "$USE_SHA1" "$USE_SECURITY")
+  mkdir -p "${WORK_DIR}/${REPORT_DIR}/tests"
+  if run_compose config -q && run_compose pull -q; then
+    TAF_DOCKER_ARGS=(--privileged)  # to clear the memory cache before measuring the startup time
+    run_taf --exclude Skipped -t performanceTest/performance-metrics-collection -cd performance-metrics \
+      --name performance -d edgex -o performance
+    TAF_DOCKER_ARGS=()
+    cp "${edgex_dir}/performance-report.xml" "${WORK_DIR}/${REPORT_DIR}/tests/"
+    cp "${edgex_dir}/performance-metrics.html" "${WORK_DIR}/${REPORT_DIR}/"
+  fi
+  check_result "Performance" tests/performance-report.xml
+  shutdown performance-test
+}
+
 case $TEST in
   smoke-test)
     functional_test --include SmokeTest
@@ -131,6 +149,7 @@ case $TEST in
     ;;
   functional-test) functional_test ;;
   integration-test) integration_test ;;
+  performance-test) performance_test ;;
 esac
 
 run_taf rebot "${REPORT_DIR}/tests" "${REPORT_DIR}/merged"
