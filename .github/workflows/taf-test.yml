@@ -1,0 +1,167 @@
+# EDX-7670 PoC: run a TAF test on GitHub-hosted runners, on amd64 and arm64, with and without security.
+name: TAF Test
+
+on:
+  workflow_call:
+    inputs:
+      test:
+        description: smoke-test, functional-test or integration-test
+        type: string
+        required: true
+      timeout:
+        description: Minutes allowed for each combination
+        type: number
+        required: true
+      ref:
+        description: edgex-taf branch to test
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  REPORT_NAME: ${{ inputs.test }}  # names the artifacts and the merged report, e.g. smoke-test-report.html
+
+jobs:
+  test:
+    name: ${{ matrix.platform.arch }}, security=${{ matrix.security }}
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+        security: [false, true]
+    env:
+      WORK_DIR: ${{ github.workspace }}
+      ARCH: ${{ matrix.platform.arch }}
+      USAGE_FILE: ${{ github.workspace }}/resource-usage.csv
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Start resource monitor
+        run: |
+          nproc; free -m; df -h /
+          cat > "$RUNNER_TEMP/monitor.sh" <<'EOF'
+          echo "time,memory_used_mb,swap_used_mb,disk_used_mb"
+          while true; do
+            mem=$(free -m | awk '/^Mem:/ {print $2 - $7} /^Swap:/ {print $3}' | paste -sd,)
+            echo "$(date +%T),${mem},$(df -m --output=used / | tail -1 | tr -d ' ')"
+            sleep 5
+          done
+          EOF
+          nohup bash "$RUNNER_TEMP/monitor.sh" > "$USAGE_FILE" 2>/dev/null &
+
+      - name: Run test
+        timeout-minutes: ${{ inputs.timeout }}
+        run: bash TAF/utils/scripts/docker/run-ci-tests.sh ${{ inputs.test }} ${{ matrix.security }}
+
+      - name: Summarize resource usage
+        if: always()
+        run: |
+          free -m; df -h /; docker system df
+          awk -F, '
+            NR == 2 { m0 = $2; d0 = $4 }
+            NR > 1  { if ($2 > m) m = $2; if ($3 > s) s = $3; if ($4 > d) d = $4 }
+            END {
+              print "\n| Resource | Before (MB) | Peak (MB) |\n| --- | --- | --- |"
+              printf "| Memory used | %d | %d |\n| Swap used | | %d |\n| Disk used | %d | %d |\n", m0, m, s, d0, d
+            }' "$USAGE_FILE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.REPORT_NAME }}-${{ matrix.platform.arch }}-security-${{ matrix.security }}
+          path: |
+            TAF/testArtifacts/reports/ci
+            TAF/testArtifacts/logs
+            resource-usage.csv
+          if-no-files-found: error
+
+  merge-reports:
+    name: Merge reports
+    needs: test
+    if: ${{ !cancelled() }}  # also merge when a combination fails
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ env.REPORT_NAME }}-*-security-*
+          path: artifacts
+
+      - name: Create a log for each combination
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work -e REPORT_NAME --entrypoint sh \
+            iotechsys/dev-testing-edgex-taf-common:palau -ec '
+              for dir in artifacts/*; do
+                name=$(basename "$dir" | sed "s/^$REPORT_NAME-//; s/-security-false//; s/-security-true/-security/")
+                files=$(find "$dir" -path "*/ci/tests/*.xml")
+                if [ -z "$files" ]; then echo "::warning::No test result for $name"; continue; fi
+                rebot --nostatusrc --name "$name" --outputdir logs --log "$name-log.html" --report NONE $files
+              done'
+
+      - name: Merge logs into one HTML file with tabs
+        run: |
+          python3 - <<'EOF'
+          import base64, os, pathlib
+
+          name = os.environ["REPORT_NAME"]
+          logs = sorted(pathlib.Path("logs").glob("*-log.html"))
+          if not logs:
+              raise SystemExit("No logs to merge")
+          tabs = "".join(
+              f'<button data-log="{base64.b64encode(log.read_bytes()).decode()}">{log.stem}</button>' for log in logs)
+          pathlib.Path(f"{name}-report.html").write_text("""<!DOCTYPE html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <title>""" + name + """ report</title>
+          <style>
+          body { display: flex; flex-direction: column; height: 100vh; margin: 0; }
+          nav { padding: 5px 10px 0; border-bottom: 1px solid #6c6; }
+          button { padding: 4px 8px; border: 1px solid #6c6; border-bottom: 0; background: #cfc; color: #666;
+                   font: bold 11px verdana, arial, sans-serif; cursor: pointer; }
+          button.selected { background: #fff; }
+          iframe { flex: 1; border: 0; }
+          </style>
+          </head>
+          <body>
+          <nav>""" + tabs + """</nav>
+          <script>
+          const buttons = document.querySelectorAll("button");
+          // Load each log on first use and keep it, so expanded items stay expanded when switching tabs
+          function show(button) {
+            if (!button.frame) {
+              const bytes = Uint8Array.from(atob(button.dataset.log), c => c.charCodeAt(0));
+              button.frame = document.createElement("iframe");
+              button.frame.src = URL.createObjectURL(new Blob([bytes], { type: "text/html" }));
+              document.body.append(button.frame);
+            }
+            buttons.forEach(b => {
+              b.classList.toggle("selected", b === button);
+              if (b.frame) b.frame.hidden = b !== button;
+            });
+          }
+          buttons.forEach(b => b.addEventListener("click", () => show(b)));
+          show(buttons[0]);
+          </script>
+          </body>
+          </html>
+          """)
+          EOF
+
+      - name: Upload merged report
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.REPORT_NAME }}-report.html
+          archive: false  # single HTML file, no need to unzip
+          if-no-files-found: error
+
+      - name: Link merged report
+        run: echo "[Merged report](${{ steps.upload.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"

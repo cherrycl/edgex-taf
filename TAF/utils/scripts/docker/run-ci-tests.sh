@@ -1,12 +1,14 @@
 #!/bin/bash
-# Run the smoke test: functional (API, device-virtual), then integration (MQTT bus).
-# Usage: WORK_DIR=<edgex-taf root> ./run-smoke-tests.sh [SECURITY_SERVICE_NEEDED: false | true]
+# Deploy EdgeX, run one kind of test and shut down. Exits 1 when a deployment or a test fails.
+# Usage: WORK_DIR=<edgex-taf root> ./run-ci-tests.sh <smoke-test | functional-test | integration-test> [SECURITY_SERVICE_NEEDED: false | true]
+# The smoke test is the cases tagged SmokeTest in the functional and integration tests.
 #
 # TUC always exits 0, even when tests fail or no test matches, so the result is
 # read from the Robot Framework output files instead of the container exit code.
 set -u
 
-SECURITY_SERVICE_NEEDED=${1:-false}
+TEST=${1:-}
+SECURITY_SERVICE_NEEDED=${2:-false}
 
 export USE_SHA1=${USE_SHA1:-palau}  # edgex-compose branch or SHA1, also used by get-uri-test-files.sh
 TAF_COMMON_IMAGE=${TAF_COMMON_IMAGE:-iotechsys/dev-testing-edgex-taf-common:palau}
@@ -15,8 +17,13 @@ ARCH=${ARCH:-x86_64}  # x86_64 or arm64
 
 [ "$SECURITY_SERVICE_NEEDED" = true ] && USE_SECURITY=-security- || USE_SECURITY=-
 
+case $TEST in
+  smoke-test | functional-test | integration-test) ;;
+  *) echo "Unknown test: '${TEST}'"; exit 1 ;;
+esac
+
 SCRIPT_DIR=${WORK_DIR}/TAF/utils/scripts/docker
-REPORT_DIR=TAF/testArtifacts/reports/smoke  # relative to WORK_DIR
+REPORT_DIR=TAF/testArtifacts/reports/ci  # relative to WORK_DIR
 SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}
 FAILED=0
 
@@ -24,7 +31,7 @@ run_taf() {
   docker run --rm --network host -v "${WORK_DIR}:${WORK_DIR}:z" -w "${WORK_DIR}" \
     --security-opt label:disable -v /var/run/docker.sock:/var/run/docker.sock \
     -e COMPOSE_IMAGE="${COMPOSE_IMAGE}" -e ARCH="${ARCH}" \
-    -e SECURITY_SERVICE_NEEDED="${SECURITY_SERVICE_NEEDED}" \
+    -e SECURITY_SERVICE_NEEDED="${SECURITY_SERVICE_NEEDED}" -v /tmp/edgex/secrets:/tmp/edgex/secrets:z \
     --env-file "${SCRIPT_DIR}/common-taf.env" "${TAF_COMMON_IMAGE}" "$@"
 }
 
@@ -68,10 +75,17 @@ deploy() {
   # The compose file is downloaded without checking the HTTP status, so validate it first
   if run_compose config -q && run_compose pull -q; then
     run_taf --include deploy-base-service -t deploy.robot -cd default \
-      --name "deploy-${strategy}" -d smoke/deploy -o "$strategy" --no-cleanup
+      --name "deploy-${strategy}" -d ci/deploy -o "$strategy" --no-cleanup
     wait_for_device_virtual
   fi
   check_result "Deploy for ${strategy}" "deploy/${strategy}-report.xml"
+}
+
+run_tests() {
+  local name=$1 output=$2
+  shift 2
+  run_taf --exclude Skipped "$@" --name "$output" -d ci/tests -o "$output" --no-cleanup
+  check_result "$name" "tests/${output}-report.xml"
 }
 
 shutdown() {
@@ -92,23 +106,32 @@ mkdir -p "${WORK_DIR}/${REPORT_DIR}"
   echo "| --- | --- | --- | --- | --- |"
 } >> "$SUMMARY"
 
-if deploy functional-test; then
-  run_taf --exclude Skipped --include SmokeTest -t functionalTest/API -cd default \
-    --name functional -d smoke/tests -o functional --no-cleanup
-  check_result "Functional API" tests/functional-report.xml
+functional_test() {
+  if deploy functional-test; then
+    run_tests "Functional API" api -t functionalTest/API -cd default "$@"
+    run_tests "Functional device-virtual" device-virtual -t functionalTest/device-service -cd device-virtual "$@"
+    # The smoke test only covers device-virtual
+    [ "$TEST" = smoke-test ] ||
+      run_tests "Functional device-modbus" device-modbus -t functionalTest/device-service -cd device-modbus "$@"
+  fi
+  shutdown functional-test
+}
 
-  run_taf --exclude Skipped --include SmokeTest -t functionalTest/device-service -cd device-virtual \
-    --name device-virtual -d smoke/tests -o device-virtual --no-cleanup
-  check_result "Functional device-virtual" tests/device-virtual-report.xml
-fi
-shutdown functional-test
+integration_test() {
+  if deploy integration-test; then
+    run_tests "Integration" integration -t integrationTest -cd device-virtual "$@"
+  fi
+  shutdown integration-test
+}
 
-if deploy integration-test; then
-  run_taf --exclude Skipped --include SmokeTest -t integrationTest -cd device-virtual \
-    --name integration -d smoke/tests -o integration-mqtt --no-cleanup
-  check_result "Integration MQTT" tests/integration-mqtt-report.xml
-fi
-shutdown integration-test
+case $TEST in
+  smoke-test)
+    functional_test --include SmokeTest
+    integration_test --include SmokeTest
+    ;;
+  functional-test) functional_test ;;
+  integration-test) integration_test ;;
+esac
 
 run_taf rebot "${REPORT_DIR}/tests" "${REPORT_DIR}/merged"
 

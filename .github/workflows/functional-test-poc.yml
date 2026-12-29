@@ -1,0 +1,21 @@
+# EDX-7670 PoC: runs daily, and on a push to a poc/** branch.
+# GitHub only runs a schedule from the default branch, so this file and taf-test.yml must be on it.
+name: Functional Test PoC
+
+on:
+  schedule:
+    - cron: '17 0 * * *'  # UTC
+  push:
+    branches: ['poc/**']
+
+permissions:
+  contents: read
+
+jobs:
+  functional-test:
+    uses: ./.github/workflows/taf-test.yml
+    with:
+      test: functional-test
+      timeout: 80
+      # A scheduled run starts on the default branch, but the test scripts are on the PoC branch
+      ref: ${{ github.event_name == 'schedule' && 'poc/EDX-7670' || github.ref }}

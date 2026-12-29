@@ -1,0 +1,19 @@
+# EDX-7670 PoC: runs daily.
+# GitHub only runs a schedule from the default branch, so this file and taf-test.yml must be on it.
+name: Integration Test PoC
+
+on:
+  schedule:
+    - cron: '17 1 * * *'  # UTC
+
+permissions:
+  contents: read
+
+jobs:
+  integration-test:
+    uses: ./.github/workflows/taf-test.yml
+    with:
+      test: integration-test
+      timeout: 50
+      # A scheduled run starts on the default branch, but the test scripts are on the PoC branch
+      ref: poc/EDX-7670
